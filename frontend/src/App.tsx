@@ -2,7 +2,6 @@ import './index.css';
 import { TopBar } from './components/TopBar';
 import { LeftPanel } from './components/LeftPanel';
 import { VideoPlayer } from './components/VideoPlayer';
-import { Timeline } from './components/Timeline';
 import { RightPanel } from './components/RightPanel';
 
 function App() {
@@ -19,7 +18,6 @@ function App() {
         {/* Center - Video Player + Timeline */}
         <div className="flex-1 flex flex-col overflow-hidden">
           <VideoPlayer />
-          <Timeline />
         </div>
 
         {/* Right Panel - Details */}

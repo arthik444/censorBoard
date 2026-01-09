@@ -35,11 +35,12 @@ def generate_video_id() -> str:
     return str(uuid.uuid4())
 
 
-def get_video_metadata_ffprobe(file_path: str) -> dict:
+def get_video_metadata(file_path: str) -> dict:
     """
-    Extract video metadata using ffprobe.
+    Extract video metadata using ffprobe with OpenCV fallback.
     Returns dict with duration, width, height, fps.
     """
+    # Try ffprobe first
     try:
         cmd = [
             "ffprobe",
@@ -51,39 +52,51 @@ def get_video_metadata_ffprobe(file_path: str) -> dict:
         ]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         
-        if result.returncode != 0:
-            raise ValueError(f"ffprobe failed: {result.stderr}")
+        if result.returncode == 0:
+            data = json.loads(result.stdout)
+            video_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
+            
+            if video_stream:
+                fps_str = video_stream.get("r_frame_rate", "30/1")
+                if "/" in fps_str:
+                    num, den = map(float, fps_str.split("/"))
+                    fps = num / den if den != 0 else 30.0
+                else:
+                    fps = float(fps_str)
+                
+                return {
+                    "duration": float(data.get("format", {}).get("duration", 0)),
+                    "width": int(video_stream.get("width", 0)),
+                    "height": int(video_stream.get("height", 0)),
+                    "fps": fps,
+                }
+    except Exception as e:
+        print(f"ffprobe failed or not found: {e}. Falling back to OpenCV.")
+
+    # Fallback to OpenCV
+    try:
+        cap = cv2.VideoCapture(file_path)
+        if not cap.isOpened():
+            raise ValueError(f"OpenCV failed to open video: {file_path}")
         
-        data = json.loads(result.stdout)
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
         
-        # Find video stream
-        video_stream = None
-        for stream in data.get("streams", []):
-            if stream.get("codec_type") == "video":
-                video_stream = stream
-                break
+        if fps <= 0: fps = 30.0
+        duration = frame_count / fps
         
-        if not video_stream:
-            raise ValueError("No video stream found")
-        
-        # Extract FPS (can be in format "30/1" or "29.97")
-        fps_str = video_stream.get("r_frame_rate", "30/1")
-        if "/" in fps_str:
-            num, den = map(float, fps_str.split("/"))
-            fps = num / den if den != 0 else 30.0
-        else:
-            fps = float(fps_str)
+        cap.release()
         
         return {
-            "duration": float(data.get("format", {}).get("duration", 0)),
-            "width": int(video_stream.get("width", 0)),
-            "height": int(video_stream.get("height", 0)),
+            "duration": duration,
+            "width": width,
+            "height": height,
             "fps": fps,
         }
-    except subprocess.TimeoutExpired:
-        raise ValueError("ffprobe timed out")
-    except json.JSONDecodeError:
-        raise ValueError("Failed to parse ffprobe output")
+    except Exception as e:
+        raise ValueError(f"Failed to extract metadata with fallback: {str(e)}")
 
 
 async def save_uploaded_video(
@@ -119,7 +132,7 @@ async def save_uploaded_video(
     
     # Extract metadata
     try:
-        probe_data = get_video_metadata_ffprobe(str(file_path))
+        probe_data = get_video_metadata(str(file_path))
     except ValueError as e:
         # Clean up on failure
         file_path.unlink(missing_ok=True)
@@ -223,6 +236,13 @@ def extract_audio(video_path: str) -> str:
     ]
     
     try:
+        # Check if ffmpeg exists
+        try:
+            subprocess.run(["ffmpeg", "-version"], capture_output=True)
+        except FileNotFoundError:
+            print("ffmpeg not found, skipping audio extraction")
+            return "" # Return empty string instead of crashing
+            
         result = subprocess.run(
             cmd,
             capture_output=True,
@@ -231,10 +251,11 @@ def extract_audio(video_path: str) -> str:
         )
         
         if result.returncode != 0:
-            raise ValueError(f"ffmpeg audio extraction failed: {result.stderr}")
+            print(f"ffmpeg audio extraction failed: {result.stderr}")
+            return "" # Return empty string
         
         if not audio_path.exists():
-            raise ValueError("Audio extraction produced no output file")
+            return ""
         
         return str(audio_path)
     

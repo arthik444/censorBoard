@@ -1,8 +1,10 @@
 import { useRef, useEffect, useState, useCallback } from 'react';
 import { Play, Pause, Volume2, VolumeX, Maximize } from 'lucide-react';
+import { Timeline } from './Timeline';
 import { cn } from '../lib/utils';
 import { useStore } from '../store/useStore';
 import { api } from '../lib/api';
+import type { Violation, ViolationType, ActionType } from '../types';
 
 function formatTime(seconds: number): string {
     const mins = Math.floor(seconds / 60);
@@ -18,7 +20,15 @@ export function VideoPlayer() {
     const [isMuted, setIsMuted] = useState(false);
     const [volume, setVolume] = useState(1);
     const [showControls, setShowControls] = useState(true);
+    const [isFullscreen, setIsFullscreen] = useState(false);
     const [lastAction, setLastAction] = useState<'play' | 'pause' | 'seek' | null>(null);
+
+    // Manual action states
+    const [showActionPopover, setShowActionPopover] = useState(false);
+    const [popoverPosition, setPopoverPosition] = useState<{ x: number; y: number } | null>(null);
+    const [replacementText, setReplacementText] = useState('');
+    const [boxToConfirm, setBoxToConfirm] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+    const [actionFeedback, setActionFeedback] = useState<string | null>(null);
 
     const {
         videoUrl,
@@ -40,6 +50,15 @@ export function VideoPlayer() {
     } = useStore();
 
     const [drawStart, setDrawStart] = useState<{ x: number; y: number } | null>(null);
+
+    // Track fullscreen status
+    useEffect(() => {
+        const handleFullscreenChange = () => {
+            setIsFullscreen(!!document.fullscreenElement);
+        };
+        document.addEventListener('fullscreenchange', handleFullscreenChange);
+        return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
+    }, []);
 
     // Sync video time with store
     useEffect(() => {
@@ -96,14 +115,14 @@ export function VideoPlayer() {
 
     // Auto-hide controls in fullscreen
     useEffect(() => {
-        if (!showControls || !document.fullscreenElement) return;
+        if (!showControls || !isFullscreen) return;
 
         const timer = setTimeout(() => {
             setShowControls(false);
         }, 3000);
 
         return () => clearTimeout(timer);
-    }, [showControls]);
+    }, [showControls, isFullscreen]);
 
     // Global keyboard shortcuts
     useEffect(() => {
@@ -138,12 +157,21 @@ export function VideoPlayer() {
                     e.preventDefault();
                     setIsMuted(!isMuted);
                     break;
+                case 'Escape':
+                    // Close popover on escape
+                    if (showActionPopover) {
+                        setShowActionPopover(false);
+                        setBoxToConfirm(null);
+                        setDrawingBox(null);
+                        setPopoverPosition(null);
+                    }
+                    break;
             }
         };
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [isMuted, isPlaying]);
+    }, [isMuted, isPlaying, showActionPopover]);
 
     // Draw bounding boxes on canvas
     useEffect(() => {
@@ -181,9 +209,10 @@ export function VideoPlayer() {
                 ctx.fillText(v.type.replace('_', ' '), boxX, boxY - 5);
             });
 
-            // Draw current drawing box
-            if (drawingBox) {
-                const { x, y, w, h } = drawingBox;
+            // Draw current drawing box OR boxToConfirm (while popover is open)
+            const activeBox = drawingBox || boxToConfirm;
+            if (activeBox) {
+                const { x, y, w, h } = activeBox;
                 ctx.strokeStyle = '#22c55e';
                 ctx.lineWidth = 2;
                 ctx.setLineDash([]);
@@ -197,11 +226,12 @@ export function VideoPlayer() {
         };
 
         draw();
-    }, [violations, selectedViolationId, currentTime, drawingBox]);
+    }, [violations, selectedViolationId, currentTime, drawingBox, boxToConfirm]);
 
     // Handle manual drawing
     const handleMouseDown = useCallback((e: React.MouseEvent) => {
         if (mode !== 'manual') return;
+        if (showActionPopover) return; // Don't start drawing if popover is open
 
         const rect = canvasRef.current?.getBoundingClientRect();
         if (!rect) return;
@@ -211,7 +241,7 @@ export function VideoPlayer() {
 
         setDrawStart({ x, y });
         setIsDrawing(true);
-    }, [mode]);
+    }, [mode, showActionPopover]);
 
     const handleMouseMove = useCallback((e: React.MouseEvent) => {
         if (!isDrawing || !drawStart) return;
@@ -230,43 +260,90 @@ export function VideoPlayer() {
         });
     }, [isDrawing, drawStart]);
 
-    const handleMouseUp = useCallback(async () => {
-        if (!isDrawing || !drawingBox || !videoId) {
-            setIsDrawing(false);
+    const handleMouseUp = useCallback((e: React.MouseEvent) => {
+        if (!isDrawing) return;
+
+        setIsDrawing(false);
+
+        // Check if we have a valid box (minimum size)
+        if (!drawingBox || drawingBox.w < 0.02 || drawingBox.h < 0.02) {
             setDrawingBox(null);
             setDrawStart(null);
             return;
         }
 
-        // Create a new user action
-        const newViolation = {
+        if (!videoId) {
+            console.error('No video ID available');
+            setDrawingBox(null);
+            setDrawStart(null);
+            return;
+        }
+
+        // Store the box locally before clearing the store
+        setBoxToConfirm({ ...drawingBox });
+        setPopoverPosition({ x: e.clientX, y: e.clientY });
+        setShowActionPopover(true);
+        setDrawingBox(null); // Clear the store's drawing box
+        setDrawStart(null);
+
+        if (videoRef.current) videoRef.current.pause();
+    }, [isDrawing, drawingBox, videoId]);
+
+    const confirmAction = async (actionType: ActionType) => {
+        if (!boxToConfirm || !videoId) {
+            console.error('Missing boxToConfirm or videoId', { boxToConfirm, videoId });
+            return;
+        }
+
+        // Show feedback immediately
+        setActionFeedback(`Adding ${actionType}...`);
+
+        const type: ViolationType = actionType === 'replace' ? 'brand_logo' : (actionType === 'mute' ? 'profanity' : 'user_defined');
+
+        const newViolation: Violation = {
             id: `user_${Date.now()}`,
-            type: 'user_defined' as const,
-            time_range: { start: currentTime, end: Math.min(currentTime + 2, duration) },
-            recommended_action: 'blur' as const,
+            type: type,
+            time_range: { start: currentTime, end: Math.min(currentTime + 2, duration || currentTime + 2) },
+            recommended_action: actionType,
             confidence: 1.0,
-            rough_bbox: drawingBox,
-            explanation: 'User-defined region',
+            rough_bbox: boxToConfirm,
+            explanation: `User-defined ${actionType}${actionType === 'replace' ? `: ${replacementText}` : ''}`,
             is_user_action: true,
         };
 
+        // Add to local store first for immediate UI feedback
         addViolation(newViolation);
 
-        // Send to backend
         try {
             await api.addManualAction(videoId, {
                 time_range: newViolation.time_range,
-                bbox: drawingBox,
-                action: 'blur',
+                bbox: boxToConfirm,
+                action: actionType,
+                replacement_description: actionType === 'replace' ? replacementText : undefined,
             });
+            setActionFeedback(`✓ ${actionType} added!`);
         } catch (error) {
             console.error('Failed to add manual action:', error);
+            setActionFeedback(`✗ Failed to add`);
         }
 
-        setIsDrawing(false);
-        setDrawingBox(null);
-        setDrawStart(null);
-    }, [isDrawing, drawingBox, videoId, currentTime, duration]);
+        // Close popover after brief feedback
+        setTimeout(() => {
+            setShowActionPopover(false);
+            setPopoverPosition(null);
+            setBoxToConfirm(null);
+            setReplacementText('');
+            setActionFeedback(null);
+        }, 500);
+    };
+
+    const cancelAction = () => {
+        setShowActionPopover(false);
+        setPopoverPosition(null);
+        setBoxToConfirm(null);
+        setReplacementText('');
+        setActionFeedback(null);
+    };
 
     const togglePlay = () => {
         if (videoRef.current) {
@@ -284,7 +361,7 @@ export function VideoPlayer() {
     const toggleFullscreen = () => {
         if (!containerRef.current) return;
         if (!document.fullscreenElement) {
-            containerRef.current.requestFullscreen();
+            containerRef.current.requestFullscreen({ navigationUI: 'hide' });
         } else {
             document.exitFullscreen();
         }
@@ -309,13 +386,13 @@ export function VideoPlayer() {
     };
 
     return (
-        <div className="flex-1 flex flex-col bg-background">
+        <div
+            ref={containerRef}
+            className="flex-1 flex flex-col bg-background overflow-hidden relative group"
+            onMouseMove={() => setShowControls(true)}
+        >
             {/* Video container */}
-            <div
-                ref={containerRef}
-                className="flex-1 relative flex items-center justify-center bg-black group overflow-hidden"
-                onMouseMove={() => setShowControls(true)}
-            >
+            <div className="flex-1 relative flex items-center justify-center bg-black overflow-hidden">
                 {videoUrl ? (
                     <>
                         <video
@@ -363,78 +440,176 @@ export function VideoPlayer() {
                 )}
             </div>
 
-            {/* Controls */}
+            {/* Controls & Timeline Wrapper */}
             <div className={cn(
-                "h-16 bg-surface border-t border-border flex items-center gap-4 px-4 transition-transform duration-300",
-                !showControls && document.fullscreenElement && "translate-y-full"
+                "bg-surface border-t border-border transition-all duration-300 z-50",
+                isFullscreen ? "absolute bottom-0 left-0 right-0 bg-black/60 backdrop-blur-md border-t-0" : "relative",
+                !showControls && isFullscreen && "translate-y-full opacity-0 pointer-events-none"
             )}>
-                <button
-                    onClick={togglePlay}
-                    disabled={!videoUrl}
-                    className="p-2 rounded-full hover:bg-surface-hover disabled:opacity-50"
-                >
-                    {isPlaying ? (
-                        <Pause className="w-5 h-5 text-white fill-white" />
-                    ) : (
-                        <Play className="w-5 h-5 text-white fill-white" />
-                    )}
-                </button>
-
-                <div className="flex items-center gap-2 text-sm text-muted flex-1">
-                    <span className="w-12 text-right tabular-nums">{formatTime(currentTime)}</span>
-                    <input
-                        type="range"
-                        min={0}
-                        max={duration || 100}
-                        step={0.01}
-                        value={currentTime}
-                        onChange={handleSeek}
-                        className="flex-1 h-1.5 bg-border rounded-full appearance-none cursor-pointer
-              [&::-webkit-slider-thumb]:appearance-none
-              [&::-webkit-slider-thumb]:w-3
-              [&::-webkit-slider-thumb]:h-3
-              [&::-webkit-slider-thumb]:rounded-full
-              [&::-webkit-slider-thumb]:bg-primary
-              hover:[&::-webkit-slider-thumb]:scale-125
-              transition-all"
-                    />
-                    <span className="w-12 tabular-nums">{formatTime(duration)}</span>
-                </div>
-
-                <div className="flex items-center gap-2 group/volume">
+                {/* Main Controls Row */}
+                <div className="h-16 flex items-center gap-4 px-4">
                     <button
-                        onClick={() => setIsMuted(!isMuted)}
-                        className="p-2 rounded-full hover:bg-surface-hover"
+                        onClick={togglePlay}
+                        disabled={!videoUrl}
+                        className="p-2 rounded-full hover:bg-surface-hover disabled:opacity-50"
                     >
-                        {isMuted || volume === 0 ? (
-                            <VolumeX className="w-5 h-5 text-muted" />
+                        {isPlaying ? (
+                            <Pause className="w-5 h-5 text-white fill-white" />
                         ) : (
-                            <Volume2 className="w-5 h-5 text-white" />
+                            <Play className="w-5 h-5 text-white fill-white" />
                         )}
                     </button>
-                    <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.05}
-                        value={isMuted ? 0 : volume}
-                        onChange={handleVolumeChange}
-                        className="w-0 group-hover/volume:w-20 transition-all h-1 bg-border rounded-full appearance-none cursor-pointer
-                [&::-webkit-slider-thumb]:appearance-none
-                [&::-webkit-slider-thumb]:w-3
-                [&::-webkit-slider-thumb]:h-3
-                [&::-webkit-slider-thumb]:rounded-full
-                [&::-webkit-slider-thumb]:bg-white shadow-[0_0_10px_rgba(0,0,0,0.5)]"
-                    />
+
+                    <div className="flex items-center gap-2 text-sm text-muted flex-1">
+                        <span className="w-12 text-right tabular-nums">{formatTime(currentTime)}</span>
+                        <input
+                            type="range"
+                            min={0}
+                            max={duration || 100}
+                            step={0.01}
+                            value={currentTime}
+                            onChange={handleSeek}
+                            className="flex-1 h-1.5 bg-border rounded-full appearance-none cursor-pointer
+                  [&::-webkit-slider-thumb]:appearance-none
+                  [&::-webkit-slider-thumb]:w-3
+                  [&::-webkit-slider-thumb]:h-3
+                  [&::-webkit-slider-thumb]:rounded-full
+                  [&::-webkit-slider-thumb]:bg-primary
+                  hover:[&::-webkit-slider-thumb]:scale-125
+                  transition-all"
+                        />
+                        <span className="w-12 tabular-nums">{formatTime(duration)}</span>
+                    </div>
+
+                    <div className="flex items-center gap-2 group/volume">
+                        <button
+                            onClick={() => setIsMuted(!isMuted)}
+                            className="p-2 rounded-full hover:bg-surface-hover"
+                        >
+                            {isMuted || volume === 0 ? (
+                                <VolumeX className="w-5 h-5 text-muted" />
+                            ) : (
+                                <Volume2 className="w-5 h-5 text-white" />
+                            )}
+                        </button>
+                        <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={isMuted ? 0 : volume}
+                            onChange={handleVolumeChange}
+                            className="w-0 group-hover/volume:w-20 transition-all h-1 bg-border rounded-full appearance-none cursor-pointer
+                    [&::-webkit-slider-thumb]:appearance-none
+                    [&::-webkit-slider-thumb]:w-3
+                    [&::-webkit-slider-thumb]:h-3
+                    [&::-webkit-slider-thumb]:rounded-full
+                    [&::-webkit-slider-thumb]:bg-white shadow-[0_0_10px_rgba(0,0,0,0.5)]"
+                        />
+                    </div>
+
+                    <button
+                        onClick={toggleFullscreen}
+                        className="p-2 rounded-full hover:bg-surface-hover"
+                    >
+                        <Maximize className="w-5 h-5 text-white" />
+                    </button>
                 </div>
 
-                <button
-                    onClick={toggleFullscreen}
-                    className="p-2 rounded-full hover:bg-surface-hover"
-                >
-                    <Maximize className="w-5 h-5 text-white" />
-                </button>
+                {/* Timeline Row */}
+                <div className={cn(
+                    "border-t border-border/50",
+                    isFullscreen && "px-4 pb-4 border-t-0"
+                )}>
+                    <Timeline />
+                </div>
             </div>
+
+            {/* Action Selection Popover */}
+            {showActionPopover && popoverPosition && (
+                <div
+                    className="fixed z-[100] bg-surface border border-border rounded-xl shadow-2xl p-4 w-72 animate-in fade-in zoom-in duration-200"
+                    style={{
+                        left: Math.min(popoverPosition.x, window.innerWidth - 290),
+                        top: Math.min(popoverPosition.y, window.innerHeight - 280)
+                    }}
+                >
+                    <h3 className="text-sm font-semibold mb-3 text-white">Select Action</h3>
+
+                    {/* Feedback message */}
+                    {actionFeedback && (
+                        <div className={cn(
+                            "mb-3 px-3 py-2 rounded-lg text-sm font-medium",
+                            actionFeedback.includes('✓') ? "bg-green-500/20 text-green-400" :
+                                actionFeedback.includes('✗') ? "bg-red-500/20 text-red-400" :
+                                    "bg-blue-500/20 text-blue-400"
+                        )}>
+                            {actionFeedback}
+                        </div>
+                    )}
+
+                    <div className="flex flex-col gap-2">
+                        <button
+                            onClick={() => confirmAction('blur')}
+                            disabled={!!actionFeedback}
+                            className={cn(
+                                "flex items-center gap-2 px-3 py-2 rounded-lg text-sm text-left transition-colors",
+                                actionFeedback ? "opacity-50 cursor-not-allowed" : "hover:bg-surface-hover"
+                            )}
+                        >
+                            <span className="w-2 h-2 rounded-full bg-red-500" />
+                            Blur Region
+                        </button>
+
+                        <div className="flex flex-col gap-2 bg-background/50 rounded-lg p-2">
+                            <input
+                                type="text"
+                                placeholder="Enter replacement text..."
+                                value={replacementText}
+                                onChange={(e) => setReplacementText(e.target.value)}
+                                disabled={!!actionFeedback}
+                                className="px-3 py-2 bg-background border border-border rounded-lg text-sm focus:border-primary outline-none w-full"
+                            />
+                            <button
+                                onClick={() => confirmAction('replace')}
+                                disabled={!replacementText || !!actionFeedback}
+                                className={cn(
+                                    "flex items-center gap-2 px-3 py-2 rounded-lg text-sm text-left transition-colors",
+                                    replacementText && !actionFeedback ? "hover:bg-surface-hover" : "opacity-50 cursor-not-allowed"
+                                )}
+                            >
+                                <span className="w-2 h-2 rounded-full bg-blue-500" />
+                                Replace with Text
+                            </button>
+                        </div>
+
+                        <button
+                            onClick={() => confirmAction('mute')}
+                            disabled={!!actionFeedback}
+                            className={cn(
+                                "flex items-center gap-2 px-3 py-2 rounded-lg text-sm text-left transition-colors",
+                                actionFeedback ? "opacity-50 cursor-not-allowed" : "hover:bg-surface-hover"
+                            )}
+                        >
+                            <span className="w-2 h-2 rounded-full bg-yellow-500" />
+                            Mute Audio
+                        </button>
+
+                        <hr className="border-border my-1" />
+
+                        <button
+                            onClick={cancelAction}
+                            disabled={!!actionFeedback}
+                            className={cn(
+                                "px-3 py-2 rounded-lg text-sm text-muted text-left transition-colors",
+                                actionFeedback ? "opacity-50 cursor-not-allowed" : "hover:bg-surface-hover"
+                            )}
+                        >
+                            Cancel
+                        </button>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }
